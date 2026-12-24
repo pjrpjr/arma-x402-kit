@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.pjrpjr/arma-x402-audit",
+  "title": "arma-x402-audit",
+  "description": "Free x402 v2, PayAI, 402index & Bazaar auditor + fixer, plus $0.01 Base USDC batch audit.",
+  "version": "1.0.0",
+  "websiteUrl": "https://arma-x402-audit.fastmesh.dev",
+  "repository": {
+    "url": "https://github.com/pjrpjr/arma-x402-kit",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://arma-x402-audit.fastmesh.dev/mcp"
+    }
+  ]
+}
