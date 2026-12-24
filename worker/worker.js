@@ -919,6 +919,12 @@ export default {
     if (url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/x402") {
       return jsonResp(wellKnownDoc(origin, env), 200);
     }
+    if (url.pathname === "/.well-known/402index-verify.txt") {
+      return new Response("86f54eab29faf2c7d476533ff09f5c8eb0322dc1ba965323fd7f58ea5617422e", {
+        status: 200,
+        headers: corsHeaders({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }),
+      });
+    }
     if (url.pathname === "/llms.txt") {
       return new Response(llmsTxt(origin, env), {
         status: 200,
