@@ -1,0 +1,95 @@
+"""Unit tests for the MIT open-source arma-x402-audit CLI."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "cli"))
+
+import x402_audit  # noqa: E402
+
+
+class TestX402Audit(unittest.TestCase):
+    def _load(self, name: str) -> dict:
+        with open(os.path.join(ROOT, "examples", name), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_valid_bazaar_v2_scores_100(self) -> None:
+        res = x402_audit.audit_payload(self._load("valid-bazaar-v2.json"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["score"], 100)
+        self.assertTrue(res["bazaar_ready"])
+        self.assertEqual(res["counts"]["CRITICAL"], 0)
+        self.assertEqual(res["counts"]["WARN"], 0)
+
+    def test_broken_cdp_eip712_catches_all_traps(self) -> None:
+        res = x402_audit.audit_payload(self._load("broken-cdp-eip712.json"))
+        crit_ids = {f["id"] for f in res["findings"] if f["severity"] == "CRITICAL"}
+        self.assertIn("X402-03", crit_ids)  # missing x402Version
+        self.assertIn("X402-05", crit_ids)  # burn payTo
+        self.assertIn("X402-06", crit_ids)  # EIP-712 USDC vs USD Coin v2
+        self.assertIn("X402-07", crit_ids)  # decimal "0.01"
+        self.assertIn("X402-08", crit_ids)  # Python bytes nonce
+        self.assertIn("X402-09", crit_ids)  # missing extensions.bazaar
+        self.assertFalse(res["bazaar_ready"])
+
+    def test_fix_output_passes_re_audit_except_placeholder_wallet(self) -> None:
+        broken = self._load("broken-cdp-eip712.json")
+        res = x402_audit.audit_payload(broken)
+        fixed = res["fixed_challenge"]
+        self.assertEqual(fixed["x402Version"], 2)
+        self.assertEqual(fixed["accepts"][0]["network"], "eip155:8453")
+        self.assertEqual(fixed["accepts"][0]["amount"], "10000")
+        self.assertEqual(fixed["accepts"][0]["extra"]["name"], "USD Coin")
+        self.assertEqual(fixed["accepts"][0]["extra"]["version"], "2")
+        self.assertNotIn("nonce", fixed["accepts"][0]["extra"])
+        fixed["accepts"][0]["payTo"] = "0x1111111111111111111111111111111111111111"
+        reaudit = x402_audit.audit_payload(fixed)
+        self.assertEqual(reaudit["counts"]["CRITICAL"], 0)
+        self.assertTrue(reaudit["bazaar_ready"])
+
+    def test_base64_header_decode_roundtrip(self) -> None:
+        payload = self._load("valid-bazaar-v2.json")
+        b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        decoded, err = x402_audit.decode_b64_json(b64)
+        self.assertIsNone(err)
+        self.assertEqual(decoded["x402Version"], 2)
+
+    def test_18_decimal_error_on_base_usdc_caught(self) -> None:
+        payload = self._load("valid-bazaar-v2.json")
+        payload["accepts"][0]["amount"] = "10000000000000000"  # 18 decimals mistake
+        res = x402_audit.audit_payload(payload)
+        crit_ids = {f["id"] for f in res["findings"] if f["severity"] == "CRITICAL"}
+        self.assertIn("X402-07", crit_ids)
+
+    def test_live_http_200_free_leak_caught(self) -> None:
+        payload = self._load("valid-bazaar-v2.json")
+        res = x402_audit.audit_payload(
+            payload,
+            http_status=200,
+            headers={},
+            url="https://api.example.com/v1/sentiment",
+        )
+        crit_ids = {f["id"] for f in res["findings"] if f["severity"] == "CRITICAL"}
+        self.assertIn("X402-01", crit_ids)
+        self.assertIn("X402-02", crit_ids)
+
+    def test_ssrf_guard_blocks_private_and_http(self) -> None:
+        for bad in (
+            "http://example.com/api",
+            "https://localhost/api",
+            "https://127.0.0.1/api",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://internal.local/x402",
+        ):
+            ok, _ = x402_audit.validate_public_https_url(bad)
+            self.assertFalse(ok, f"Should have blocked {bad}")
+
+
+if __name__ == "__main__":
+    unittest.main()

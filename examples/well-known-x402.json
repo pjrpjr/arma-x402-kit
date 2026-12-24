@@ -1,0 +1,18 @@
+{
+  "x402Version": 2,
+  "provider": {
+    "name": "Example x402 API",
+    "url": "https://api.example.com"
+  },
+  "resources": [
+    {
+      "url": "https://api.example.com/v1/sentiment",
+      "method": "POST",
+      "description": "Sentiment scoring endpoint billed at $0.01 USDC on Base.",
+      "priceUsd": "0.01",
+      "network": "eip155:8453",
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "amount": "10000"
+    }
+  ]
+}

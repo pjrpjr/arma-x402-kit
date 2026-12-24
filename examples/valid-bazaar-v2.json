@@ -1,0 +1,75 @@
+{
+  "x402Version": 2,
+  "error": "Payment Required",
+  "resource": {
+    "url": "https://api.example.com/v1/sentiment",
+    "description": "Analyze sentiment of short text snippets for autonomous agents.",
+    "mimeType": "application/json"
+  },
+  "accepts": [
+    {
+      "scheme": "exact",
+      "network": "eip155:8453",
+      "amount": "10000",
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "payTo": "0x1111111111111111111111111111111111111111",
+      "maxTimeoutSeconds": 300,
+      "extra": {
+        "name": "USD Coin",
+        "version": "2"
+      }
+    }
+  ],
+  "extensions": {
+    "bazaar": {
+      "info": {
+        "input": {
+          "type": "http",
+          "method": "POST",
+          "bodyType": "json",
+          "body": {
+            "text": "x402 v2 makes agent micropayments effortless."
+          }
+        },
+        "output": {
+          "type": "json",
+          "example": {
+            "sentiment": "positive",
+            "score": 0.91
+          }
+        }
+      },
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "object",
+            "properties": {
+              "type": { "const": "http" },
+              "method": { "enum": ["POST"] },
+              "bodyType": { "const": "json" },
+              "body": {
+                "type": "object",
+                "properties": {
+                  "text": { "type": "string", "minLength": 1 }
+                },
+                "required": ["text"]
+              }
+            },
+            "required": ["type", "method", "body"]
+          },
+          "output": {
+            "type": "object",
+            "properties": {
+              "sentiment": { "type": "string" },
+              "score": { "type": "number" }
+            },
+            "required": ["sentiment", "score"]
+          }
+        },
+        "required": ["input"]
+      }
+    }
+  }
+}

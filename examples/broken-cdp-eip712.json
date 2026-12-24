@@ -1,0 +1,17 @@
+{
+  "accepts": [
+    {
+      "scheme": "exact",
+      "network": "base",
+      "maxAmountRequired": "0.01",
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "payTo": "0x0000000000000000000000000000000000000000",
+      "maxTimeoutSeconds": 5,
+      "extra": {
+        "name": "USDC",
+        "version": "1",
+        "nonce": "b'\\xde\\xad\\xbe\\xef'"
+      }
+    }
+  ]
+}
