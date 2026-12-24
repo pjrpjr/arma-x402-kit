@@ -1,5 +1,7 @@
 # arma-x402-kit
 
+![arma-x402-kit banner](assets/cover.png)
+
 **Catch all 12 silent x402 v2, Coinbase CDP Bazaar, and EIP-3009 traps before autonomous agents drop your API.**
 
 - **Live Free Web Auditor & Auto-Fixer:** https://arma-x402-audit.fastmesh.dev
