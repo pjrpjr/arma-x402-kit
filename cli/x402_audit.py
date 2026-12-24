@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # Known USDC contracts & decimals (atomic units per 1.00 USDC).
 KNOWN_USDC_CONTRACTS: Dict[str, Dict[str, Any]] = {
@@ -350,6 +350,15 @@ def audit_payload(
             findings.append(_finding("X402-01", "PASS", "Returns HTTP 402 on unpaid probe", "Unauthenticated request properly returned 402 Payment Required."))
         elif http_status == 200:
             findings.append(_finding("X402-01", "CRITICAL", "Free-leak / cache bypass (returned HTTP 200)", "Unpaid probe returned 200 OK instead of 402. Middleware or CDN cache is bypassing payment gating.", "Ensure payment middleware runs before route handler and set Cache-Control: no-store."))
+        elif http_status in (404, 405):
+            allow = hdrs.get("allow", "")
+            allow_note = f" (Allow: {allow})" if allow else ""
+            detail = (
+                f"Server returned {http_status}{allow_note} — route likely expects another HTTP method (e.g. POST) rather than GET."
+                if allow and "GET" not in allow.upper()
+                else f"Expected 402 Payment Required on unpaid request, got {http_status}{allow_note}. Check route path or probe with OPTIONS/POST."
+            )
+            findings.append(_finding("X402-01", "CRITICAL", f"Unexpected HTTP status {http_status}{allow_note}", detail, "Verify HTTP method via Allow/OPTIONS before marking route down, or return 402 on unpaid requests."))
         else:
             findings.append(_finding("X402-01", "CRITICAL", f"Unexpected HTTP status {http_status}", f"Expected 402 Payment Required on unpaid request, got {http_status}.", "Return HTTP 402 with a base64 PAYMENT-REQUIRED header."))
     else:
@@ -434,21 +443,54 @@ def audit_payload(
     else:
         findings.append(_finding("X402-05", "CRITICAL", f"Invalid payTo address format: {pay_to}", "Expected 0x + 40 hex chars (EVM) or 32-44 char base58 (Solana).", "Fix payTo encoding."))
 
-    # X402-06: EIP-712 domain mismatch (CDP silent rejection trap!)
+    # X402-06: Multi-accepts[] EIP-712 domain verification (no false positives on EURC/Gateway/alt chains!)
+    accepts_summary: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(accepts):
+        item = entry if isinstance(entry, dict) else {}
+        enet = _normalize_network(item.get("network"))
+        easset = str(item.get("asset", "")).strip()
+        eextra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+        eknown = KNOWN_USDC_CONTRACTS.get(enet)
+        if eknown and easset.lower() == eknown["address"].lower():
+            ename = eextra.get("name")
+            eversion = str(eextra.get("version")) if eextra.get("version") is not None else None
+            ok_dom = ename == eknown["name"] and eversion == eknown["version"]
+            accepts_summary.append({
+                "index": idx,
+                "network": str(item.get("network", "")),
+                "asset": easset,
+                "asset_label": f"{eknown['label']} USDC",
+                "status": "valid_usdc" if ok_dom else "eip712_mismatch",
+                "note": f"extra.name='{ename}', extra.version='{eversion}'" if ok_dom else f"Expected name='{eknown['name']}', version='{eknown['version']}', got name={ename!r}, version={eversion!r}",
+            })
+        else:
+            label = str(eextra.get("name")) if eextra.get("name") else ("Solana asset" if enet.startswith("solana:") else "alt-asset/chain")
+            accepts_summary.append({
+                "index": idx,
+                "network": str(item.get("network", "")),
+                "asset": easset,
+                "asset_label": label,
+                "status": "alt_asset_ok",
+                "note": "Non-registry or alt-chain entry respected without false-positive USDC EIP-712 failure.",
+            })
+
+    bad_usdc = [s for s in accepts_summary if s["status"] == "eip712_mismatch"]
+    good_usdc = [s for s in accepts_summary if s["status"] == "valid_usdc"]
+    alt_entries = [s for s in accepts_summary if s["status"] == "alt_asset_ok"]
+
     asset = str(first.get("asset", "")).strip()
     extra = first.get("extra") if isinstance(first.get("extra"), dict) else {}
     known = KNOWN_USDC_CONTRACTS.get(norm_net)
-    if known and asset.lower() == known["address"].lower():
-        ename = extra.get("name")
-        eversion = str(extra.get("version")) if extra.get("version") is not None else None
-        if ename == known["name"] and eversion == known["version"]:
-            findings.append(_finding("X402-06", "PASS", f"EIP-712 domain matches {known['label']} USDC", f"extra.name='{ename}', extra.version='{eversion}' verified."))
-        else:
-            findings.append(_finding("X402-06", "CRITICAL", "EIP-712 domain mismatch (silent invalid_signature!)", f"For {known['label']} USDC, expected extra.name='{known['name']}' and version='{known['version']}', got name={ename!r}, version={eversion!r}.", f"Set extra: {{\"name\": \"{known['name']}\", \"version\": \"{known['version']}\"}}."))
+    if bad_usdc:
+        fb = bad_usdc[0]
+        findings.append(_finding("X402-06", "CRITICAL", f"EIP-712 domain mismatch on {len(bad_usdc)} known USDC entry(s)", f"accepts[{fb['index']}] ({fb['asset_label']}): {fb['note']}.", "Set extra: {\"name\": \"USD Coin\", \"version\": \"2\"} for mainnet USDC."))
+    elif good_usdc:
+        alt_note = f"; {len(alt_entries)} alt-asset/chain entry(s) respected without false positive" if alt_entries else ""
+        findings.append(_finding("X402-06", "PASS", f"EIP-712 domain matches across {len(accepts_summary)} accepts[] entry(s)", f"{good_usdc[0]['asset_label']} verified ({good_usdc[0]['note']}){alt_note}."))
     elif asset.startswith("0x") and (not extra.get("name") or not extra.get("version")):
         findings.append(_finding("X402-06", "WARN", "Missing EIP-712 extra.name/version", "EIP-3009 signing clients rely on extra.name and extra.version to compute the domain separator.", "Specify extra.name and extra.version matching the token contract."))
     else:
-        findings.append(_finding("X402-06", "PASS", "Asset EIP-712 domain check passed", "No known EIP-712 mismatch detected."))
+        findings.append(_finding("X402-06", "PASS", "Asset EIP-712 domain check passed", f"Checked {len(accepts_summary)} accepts[] entry(s); no known USDC domain mismatch."))
 
     # X402-07: Atomic decimals trap
     raw_amt = first.get(amount_field) if amount_field else None
@@ -467,24 +509,53 @@ def audit_payload(
             usd_hint = f" (~${int(amt_str) / (10 ** known['decimals']):.6g} on {known['label']})"
         findings.append(_finding("X402-07", "PASS", f"Atomic amount format valid: {amt_str}{usd_hint}", "Positive integer atomic unit string."))
 
-    # X402-08: Nonce bytes-vs-hex & timeout bounds
+    # X402-08: Nonce bytes-vs-hex, timeout & expiry/validBefore bounds
+    import datetime as _dt
+    import time as _time
     nonce = extra.get("nonce") or first.get("nonce")
     timeout = first.get("maxTimeoutSeconds")
     issues_08: List[str] = []
+    crit_08 = False
     if nonce is not None:
         if not isinstance(nonce, str) or nonce.startswith(("b'", 'b"')):
+            crit_08 = True
             issues_08.append(f"Nonce looks like Python bytes repr ({nonce!r}); facilitators require a 0x hex string.")
         elif not HEX_NONCE_RE.match(nonce):
+            crit_08 = True
             issues_08.append(f"Nonce ({nonce!r}) is not a valid 0x-prefixed hex string (16-128 hex chars).")
+    raw_exp = extra.get("expires") if extra.get("expires") is not None else (
+        active.get("expires") if active.get("expires") is not None else (
+            extra.get("validBefore") if extra.get("validBefore") is not None else first.get("validBefore")
+        )
+    )
+    if raw_exp is not None:
+        exp_sec: Optional[float] = None
+        if isinstance(raw_exp, (int, float)):
+            exp_sec = float(raw_exp) / 1000.0 if float(raw_exp) > 1e12 else float(raw_exp)
+        elif isinstance(raw_exp, str) and raw_exp.strip().isdigit():
+            val_n = float(raw_exp.strip())
+            exp_sec = val_n / 1000.0 if val_n > 1e12 else val_n
+        elif isinstance(raw_exp, str):
+            try:
+                exp_sec = _dt.datetime.fromisoformat(raw_exp.strip().replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                exp_sec = None
+        now_sec = _time.time()
+        if exp_sec is None:
+            issues_08.append(f"Unparseable expiry/validBefore ({raw_exp!r}).")
+        elif exp_sec <= now_sec + 10:
+            crit_08 = True
+            issues_08.append(f"Challenge expires/validBefore ({int(exp_sec)}) is already expired or <10s away.")
+        elif exp_sec > now_sec + 86400:
+            issues_08.append(f"Challenge expiry/validBefore is >24h ahead ({int((exp_sec - now_sec) / 3600)}h) — tighten replay window.")
     if timeout is None:
         issues_08.append("maxTimeoutSeconds is omitted (recommended: 60-300).")
     elif not isinstance(timeout, int) or timeout < 10 or timeout > 3600:
         issues_08.append(f"maxTimeoutSeconds={timeout!r} outside safe range [10, 3600].")
     if issues_08:
-        sev = "CRITICAL" if nonce is not None and (not isinstance(nonce, str) or nonce.startswith(("b'", 'b"')) or not HEX_NONCE_RE.match(nonce)) else "WARN"
-        findings.append(_finding("X402-08", sev, "Nonce / timeout hardening issue", " ".join(issues_08), "Cast nonces to 0x hex strings (e.g. '0x' + nonce.hex()) and set maxTimeoutSeconds: 300."))
+        findings.append(_finding("X402-08", "CRITICAL" if crit_08 else "WARN", "Nonce / timeout / expiry hardening issue", " ".join(issues_08), "Cast nonces to 0x hex strings, keep expires/validBefore inside [10s, 24h], and set maxTimeoutSeconds: 300."))
     else:
-        findings.append(_finding("X402-08", "PASS", "Nonce & timeout window valid", f"maxTimeoutSeconds={timeout}; no malformed nonce detected."))
+        findings.append(_finding("X402-08", "PASS", "Nonce, timeout & expiry window valid", f"maxTimeoutSeconds={timeout}; no malformed nonce detected."))
 
     # X402-09: extensions.bazaar schema
     ext = active.get("extensions") if isinstance(active.get("extensions"), dict) else {}
@@ -506,13 +577,20 @@ def audit_payload(
         else:
             findings.append(_finding("X402-09", "PASS", "extensions.bazaar discovery schema present", "Contains info.input, info.output, and JSON Schema object."))
 
-    # X402-10: Cache-Control safety
+    # X402-10: Cache-Control & CF-Cache-Status / Age edge safety
     if is_live:
         cc = hdrs.get("cache-control", "").lower()
-        if "no-store" in cc or "private" in cc:
-            findings.append(_finding("X402-10", "PASS", "Cache-Control prevents challenge leakage", f"Cache-Control: {hdrs.get('cache-control')}"))
+        cf_cache = hdrs.get("cf-cache-status", "").upper()
+        age_raw = str(hdrs.get("age", "")).strip()
+        age_num = int(age_raw) if age_raw.isdigit() else 0
+        if cf_cache in ("HIT", "STALE", "REVALIDATED") or age_num > 0:
+            findings.append(_finding("X402-10", "CRITICAL", "CDN cache hit on 402 response", f"CF-Cache-Status={cf_cache or '(none)'}, Age={age_num}, Cache-Control={hdrs.get('cache-control') or '(missing)'}. Cached challenges serve stale quotes or leak paid 200s.", "Bypass edge cache and set Cache-Control: no-store on all x402-gated routes."))
+        elif "no-store" in cc or "private" in cc:
+            cf_note = f" (CF-Cache-Status: {cf_cache})" if cf_cache else ""
+            findings.append(_finding("X402-10", "PASS", "Cache-Control & edge cache safe", f"Cache-Control: {hdrs.get('cache-control')}{cf_note}"))
         else:
-            findings.append(_finding("X402-10", "WARN", "Missing Cache-Control: no-store on 402", f"Got Cache-Control: {hdrs.get('cache-control') or '(missing)'}. CDNs may cache paid/unpaid responses.", "Add Cache-Control: no-store on all x402-gated routes."))
+            cf_note = f", CF-Cache-Status: {cf_cache}" if cf_cache else ""
+            findings.append(_finding("X402-10", "WARN", "Missing Cache-Control: no-store on 402", f"Got Cache-Control: {hdrs.get('cache-control') or '(missing)'}{cf_note}. CDNs may cache paid/unpaid responses.", "Add Cache-Control: no-store on all x402-gated routes."))
     else:
         findings.append(_finding("X402-10", "PASS", "Cache-Control check skipped (payload mode)", "Run with --url to verify live response headers."))
 
@@ -546,13 +624,14 @@ def audit_payload(
         findings.append(_finding("X402-12", "WARN", "Missing HTTPS resource.url", "Add resource.url (https://...) for v2 canonical resource binding.", "Add \"resource\": {\"url\": \"https://...\", \"description\": \"...\", \"mimeType\": \"application/json\"}."))
 
     fixed = _generate_fix(active, url)
-    return _summarize(findings, fixed, url)
+    return _summarize(findings, fixed, url, accepts_summary)
 
 
 def _summarize(
     findings: List[Dict[str, str]],
     fixed: Optional[Dict[str, Any]],
     url: str,
+    accepts_summary: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     score = 100
     counts = {"PASS": 0, "WARN": 0, "CRITICAL": 0}
@@ -573,6 +652,7 @@ def _summarize(
         "grade": "A" if score >= 90 else ("B" if score >= 75 else ("C" if score >= 55 else "F")),
         "bazaar_ready": bazaar_ready,
         "counts": counts,
+        "accepts_summary": accepts_summary or [],
         "findings": findings,
         "fixed_challenge": fixed,
     }

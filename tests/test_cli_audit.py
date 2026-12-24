@@ -117,6 +117,56 @@ class TestX402Audit(unittest.TestCase):
         x11 = [f for f in res["findings"] if f["id"] == "X402-11"][0]
         self.assertEqual(x11["severity"], "WARN")
 
+    def test_multi_accepts_eurc_and_gateway_no_false_positive(self) -> None:
+        payload = self._load("valid-bazaar-v2.json")
+        payload["accepts"].append({
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "amount": "10000",
+            "asset": "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42",  # EURC on Base
+            "payTo": "0x1111111111111111111111111111111111111111",
+            "maxTimeoutSeconds": 300,
+            "extra": {"name": "EURC", "version": "2"},
+        })
+        payload["accepts"].append({
+            "scheme": "GatewayWalletBatched",
+            "network": "eip155:8453",
+            "amount": "10000",
+            "asset": "0x77777777777777777777777777777777777700ee",
+            "payTo": "0x1111111111111111111111111111111111111111",
+            "maxTimeoutSeconds": 300,
+            "extra": {"name": "GatewayWalletBatched", "version": "1"},
+        })
+        res = x402_audit.audit_payload(payload)
+        self.assertEqual(res["score"], 100)
+        self.assertEqual(len(res["accepts_summary"]), 3)
+        self.assertEqual(res["accepts_summary"][0]["status"], "valid_usdc")
+        self.assertEqual(res["accepts_summary"][1]["status"], "alt_asset_ok")
+
+    def test_cf_cache_hit_and_expiry_and_allow_hint(self) -> None:
+        hdr = self._load("valid-bazaar-v2.json")
+        hdr["accepts"][0]["extra"]["expires"] = 1000  # expired in 1970
+        res = x402_audit.audit_payload(
+            hdr,
+            http_status=402,
+            headers={
+                "payment-required": base64.b64encode(json.dumps(hdr).encode()).decode(),
+                "cache-control": "no-store",
+                "cf-cache-status": "HIT",
+                "age": "42",
+                "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+            },
+            header_payload=hdr,
+            url="https://api.example.com/v1/sentiment",
+        )
+        crit_ids = {f["id"] for f in res["findings"] if f["severity"] == "CRITICAL"}
+        self.assertIn("X402-08", crit_ids)  # expired
+        self.assertIn("X402-10", crit_ids)  # CF-Cache-Status: HIT / Age: 42
+
+        res_405 = x402_audit.audit_payload(None, http_status=405, headers={"allow": "POST, OPTIONS"}, url="https://api.example.com/paid")
+        x01 = [f for f in res_405["findings"] if f["id"] == "X402-01"][0]
+        self.assertIn("Allow: POST", x01["title"])
+
     def test_ssrf_guard_blocks_private_and_http(self) -> None:
         for bad in (
             "http://example.com/api",

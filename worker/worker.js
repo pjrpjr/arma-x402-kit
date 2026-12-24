@@ -3,7 +3,7 @@
 // MIT core: https://github.com/pjrpjr/arma-x402-kit
 // Pro Kit ($9): https://panjinrun.gumroad.com/l/arma-x402-kit
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const DEFAULT_PAY_TO = "0xABC09A1A1735Bad229e4A3d8032B1B1267C058c2";
@@ -209,7 +209,13 @@ function runAudit({ payload, httpStatus = null, headers = {}, headerPayload = nu
   if (live) {
     if (httpStatus === 402) f.push(finding("X402-01", "PASS", "Returns HTTP 402 on unpaid probe", "Unauthenticated request properly gated with 402."));
     else if (httpStatus === 200) f.push(finding("X402-01", "CRITICAL", "Free-leak / cache bypass (HTTP 200)", "Unpaid request returned 200 OK instead of 402.", "Run paywall middleware before handlers and set Cache-Control: no-store."));
-    else f.push(finding("X402-01", "CRITICAL", `Unexpected HTTP ${httpStatus}`, `Expected 402 Payment Required, got ${httpStatus}.`, "Return HTTP 402 with PAYMENT-REQUIRED base64 header."));
+    else if (httpStatus === 404 || httpStatus === 405) {
+      const allow = h["allow"] ? ` (Allow: ${h["allow"]})` : "";
+      const methodHint = h["allow"] && !h["allow"].toUpperCase().includes("GET")
+        ? `Server returned ${httpStatus}${allow} — this route likely requires another HTTP method (e.g. POST) rather than GET.`
+        : `Expected 402 Payment Required, got ${httpStatus}${allow}. Check route path or probe with OPTIONS/POST.`;
+      f.push(finding("X402-01", "CRITICAL", `Unexpected HTTP ${httpStatus}${allow}`, methodHint, "Verify HTTP method via Allow/OPTIONS before marking route down, or return 402 on unpaid requests."));
+    } else f.push(finding("X402-01", "CRITICAL", `Unexpected HTTP ${httpStatus}`, `Expected 402 Payment Required, got ${httpStatus}.`, "Return HTTP 402 with PAYMENT-REQUIRED base64 header."));
   } else {
     f.push(finding("X402-01", "PASS", "Payload audit mode", "Live HTTP 402 check skipped (paste mode)."));
   }
@@ -276,19 +282,53 @@ function runAudit({ payload, httpStatus = null, headers = {}, headerPayload = nu
   else if (EVM_RE.test(pt) || SOL_RE.test(pt)) f.push(finding("X402-05", "PASS", "payTo address valid", `${pt.slice(0, 10)}...${pt.slice(-4)}`));
   else f.push(finding("X402-05", "CRITICAL", `Invalid payTo format: ${pt}`, "Expected EVM 0x40-hex or Solana base58.", "Fix wallet address formatting."));
 
+  const acceptsSummary = accepts.map((entry, idx) => {
+    const item = entry && typeof entry === "object" ? entry : {};
+    const enet = normNet(item.network);
+    const easset = String(item.asset || "").trim();
+    const eextra = item.extra && typeof item.extra === "object" ? item.extra : {};
+    const eknown = KNOWN_USDC[enet];
+    if (eknown && easset.toLowerCase() === eknown.address) {
+      const okDomain = eextra.name === eknown.name && String(eextra.version) === eknown.version;
+      return {
+        index: idx,
+        network: String(item.network || ""),
+        asset: easset,
+        asset_label: `${eknown.label} USDC`,
+        status: okDomain ? "valid_usdc" : "eip712_mismatch",
+        note: okDomain
+          ? `extra.name="${eextra.name}", version="${eextra.version}"`
+          : `Expected name="${eknown.name}", version="${eknown.version}"; got name=${JSON.stringify(eextra.name)}, version=${JSON.stringify(eextra.version)}`,
+      };
+    }
+    const label = eextra.name ? String(eextra.name) : (enet.startsWith("solana:") ? "Solana asset" : "alt-asset/chain");
+    return {
+      index: idx,
+      network: String(item.network || ""),
+      asset: easset,
+      asset_label: label,
+      status: "alt_asset_ok",
+      note: "Non-registry or alt-chain entry respected without false-positive USDC EIP-712 failure.",
+    };
+  });
+
+  const badUsdc = acceptsSummary.filter((s) => s.status === "eip712_mismatch");
+  const goodUsdc = acceptsSummary.filter((s) => s.status === "valid_usdc");
+  const altEntries = acceptsSummary.filter((s) => s.status === "alt_asset_ok");
+
   const asset = String(a0.asset || "").trim();
   const extra = a0.extra && typeof a0.extra === "object" ? a0.extra : {};
   const known = KNOWN_USDC[nnet];
-  if (known && asset.toLowerCase() === known.address) {
-    if (extra.name === known.name && String(extra.version) === known.version) {
-      f.push(finding("X402-06", "PASS", `EIP-712 domain matches ${known.label} USDC`, `name="${extra.name}", version="${extra.version}"`));
-    } else {
-      f.push(finding("X402-06", "CRITICAL", "EIP-712 domain mismatch (invalid_signature trap!)", `Expected name="${known.name}", version="${known.version}"; got name=${JSON.stringify(extra.name)}, version=${JSON.stringify(extra.version)}.`, `Set extra: { name: "${known.name}", version: "${known.version}" }`));
-    }
+  if (badUsdc.length > 0) {
+    const firstBad = badUsdc[0];
+    f.push(finding("X402-06", "CRITICAL", `EIP-712 domain mismatch on ${badUsdc.length} known USDC entry(s)`, `accepts[${firstBad.index}] (${firstBad.asset_label}): ${firstBad.note}`, `Set extra: { name: "USD Coin", version: "2" } for Base/Polygon/Arbitrum/BSC mainnet USDC.`));
+  } else if (goodUsdc.length > 0) {
+    const altNote = altEntries.length ? `; ${altEntries.length} alt-asset/chain entry(s) respected without false positive` : "";
+    f.push(finding("X402-06", "PASS", `EIP-712 domain matches across ${acceptsSummary.length} accepts[] entry(s)`, `${goodUsdc[0].asset_label} verified (${goodUsdc[0].note})${altNote}.`));
   } else if (asset.startsWith("0x") && (!extra.name || !extra.version)) {
     f.push(finding("X402-06", "WARN", "Missing EIP-712 extra.name/version", "EIP-3009 signing needs exact token domain metadata.", "Add extra.name and extra.version."));
   } else {
-    f.push(finding("X402-06", "PASS", "EIP-712 domain check passed", "No known contract domain mismatch."));
+    f.push(finding("X402-06", "PASS", "EIP-712 domain check passed", `Checked ${acceptsSummary.length} accepts[] entry(s); no known USDC domain mismatch.`));
   }
 
   const rawAmt = amtKey ? a0[amtKey] : undefined;
@@ -312,11 +352,33 @@ function runAudit({ payload, httpStatus = null, headers = {}, headerPayload = nu
       nIssues.push(`Malformed nonce (${JSON.stringify(nonce)}); CDP/facilitators expect 0x-hex string.`);
     }
   }
+  const rawExpiry = extra.expires ?? active.expires ?? extra.validBefore ?? a0.validBefore;
+  if (rawExpiry !== undefined && rawExpiry !== null) {
+    let expSec = NaN;
+    if (typeof rawExpiry === "number" && Number.isFinite(rawExpiry)) {
+      expSec = rawExpiry > 1e12 ? rawExpiry / 1000 : rawExpiry;
+    } else if (typeof rawExpiry === "string" && /^\d+$/.test(rawExpiry.trim())) {
+      const n = Number(rawExpiry.trim());
+      expSec = n > 1e12 ? n / 1000 : n;
+    } else if (typeof rawExpiry === "string") {
+      const ms = Date.parse(rawExpiry);
+      if (Number.isFinite(ms)) expSec = ms / 1000;
+    }
+    const nowSec = Date.now() / 1000;
+    if (!Number.isFinite(expSec)) {
+      nIssues.push(`Unparseable expiry/validBefore (${JSON.stringify(rawExpiry)}).`);
+    } else if (expSec <= nowSec + 10) {
+      nCrit = true;
+      nIssues.push(`Challenge expires/validBefore (${Math.round(expSec)}) is already expired or <10s away.`);
+    } else if (expSec > nowSec + 86400) {
+      nIssues.push(`Challenge expiry/validBefore is >24h ahead (${Math.round((expSec - nowSec) / 3600)}h) — tighten replay window.`);
+    }
+  }
   if (!Number.isInteger(timeout) || timeout < 10 || timeout > 3600) {
     nIssues.push(`maxTimeoutSeconds=${JSON.stringify(timeout)} outside [10, 3600].`);
   }
-  if (nIssues.length) f.push(finding("X402-08", nCrit ? "CRITICAL" : "WARN", "Nonce / timeout issue", nIssues.join(" "), "Cast nonces to 0x hex string and set maxTimeoutSeconds: 300."));
-  else f.push(finding("X402-08", "PASS", "Nonce & timeout window valid", `maxTimeoutSeconds=${timeout}`));
+  if (nIssues.length) f.push(finding("X402-08", nCrit ? "CRITICAL" : "WARN", "Nonce / timeout / expiry issue", nIssues.join(" "), "Cast nonces to 0x hex string, keep validBefore/expires inside [10s, 24h], and set maxTimeoutSeconds: 300."));
+  else f.push(finding("X402-08", "PASS", "Nonce, timeout & expiry window valid", `maxTimeoutSeconds=${timeout}`));
 
   const bazaar = active.extensions && active.extensions.bazaar;
   if (!bazaar || typeof bazaar !== "object") {
@@ -332,8 +394,16 @@ function runAudit({ payload, httpStatus = null, headers = {}, headerPayload = nu
 
   if (live) {
     const cc = (h["cache-control"] || "").toLowerCase();
-    if (cc.includes("no-store") || cc.includes("private")) f.push(finding("X402-10", "PASS", "Cache-Control safe", `Cache-Control: ${h["cache-control"]}`));
-    else f.push(finding("X402-10", "WARN", "Missing Cache-Control: no-store", "CDNs could cache 402 or paid responses.", "Set Cache-Control: no-store on gated routes."));
+    const cfCache = (h["cf-cache-status"] || "").toUpperCase();
+    const ageNum = h["age"] !== undefined && /^\d+$/.test(String(h["age"]).trim()) ? Number(h["age"]) : 0;
+    if (cfCache === "HIT" || cfCache === "STALE" || cfCache === "REVALIDATED" || ageNum > 0) {
+      f.push(finding("X402-10", "CRITICAL", "CDN cache hit on 402 response", `CF-Cache-Status=${cfCache || "(none)"}, Age=${ageNum}, Cache-Control=${h["cache-control"] || "(missing)"}. Cached challenges can serve stale quotes or leak paid 200s.`, "Bypass edge cache and set Cache-Control: no-store on all x402-gated routes."));
+    } else if (cc.includes("no-store") || cc.includes("private")) {
+      const cfNote = cfCache ? ` (CF-Cache-Status: ${cfCache})` : "";
+      f.push(finding("X402-10", "PASS", "Cache-Control & edge cache safe", `Cache-Control: ${h["cache-control"]}${cfNote}`));
+    } else {
+      f.push(finding("X402-10", "WARN", "Missing Cache-Control: no-store", `Got Cache-Control: ${h["cache-control"] || "(missing)"}${cfCache ? `, CF-Cache-Status: ${cfCache}` : ""}. CDNs could cache 402 or paid responses.`, "Set Cache-Control: no-store on gated routes."));
+    }
 
     const exTokens = new Set((h["access-control-expose-headers"] || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
     if ((exTokens.has("payment-required") && exTokens.has("payment-response")) || exTokens.has("*")) {
@@ -360,10 +430,10 @@ function runAudit({ payload, httpStatus = null, headers = {}, headerPayload = nu
     f.push(finding("X402-12", "WARN", "Missing HTTPS resource.url", "Add canonical https:// resource.url.", "Populate resource.url."));
   }
 
-  return summarize(f, buildFix(active, url), url);
+  return summarize(f, buildFix(active, url), url, acceptsSummary);
 }
 
-function summarize(findings, fixed, target) {
+function summarize(findings, fixed, target, acceptsSummary = []) {
   const counts = { PASS: 0, WARN: 0, CRITICAL: 0 };
   let score = 100;
   for (const item of findings) {
@@ -371,7 +441,7 @@ function summarize(findings, fixed, target) {
     if (item.severity === "CRITICAL") score -= 18;
     if (item.severity === "WARN") score -= 6;
   }
-  score = Math.max(0, Math.min(100, score));
+  score = Math.max(0, minScore(score));
   return {
     ok: true,
     tool: `arma-x402-audit/${VERSION}`,
@@ -380,11 +450,16 @@ function summarize(findings, fixed, target) {
     grade: score >= 90 ? "A" : score >= 75 ? "B" : score >= 55 ? "C" : "F",
     bazaar_ready: counts.CRITICAL === 0 && score >= 85,
     counts,
+    accepts_summary: acceptsSummary,
     findings,
     fixed_challenge: fixed,
     pro_kit_url: GUMROAD_URL,
     github_url: GITHUB_URL,
   };
+}
+
+function minScore(score) {
+  return Math.min(100, score);
 }
 
 async function safeFetch(rawUrl) {
@@ -527,7 +602,7 @@ function wellKnownDoc(origin, env) {
     mcp: {
       transport: "streamable-http",
       url: `${origin}/mcp`,
-      tools: ["audit_x402_endpoint", "audit_x402_payload", "deep_audit_x402_batch"],
+      tools: ["audit_x402_endpoint", "audit_x402_payload", "get_x402_fix_snippets", "deep_audit_x402_batch"],
     },
   };
 }
@@ -925,6 +1000,17 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "get_x402_fix_snippets",
+    description: "Return copy-paste CI snippets for canonical header-vs-body JSON diff verification, CF-Cache-Status / Cache-Control: no-store safety, Allow/OPTIONS method checking, and Base USDC EIP-712 domain config.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runtime: { type: "string", enum: ["all", "python", "js"], description: "Filter snippet runtime (default: all)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "deep_audit_x402_batch",
     description: "Batch-audit up to 5 public HTTPS x402 endpoints in one call with remediated JSON challenges. Paid x402 v2 tool ($0.01 USDC on Base eip155:8453 via PayAI); unpaid calls return HTTP 402 with PAYMENT-REQUIRED header.",
     inputSchema: {
@@ -977,51 +1063,31 @@ async function handleMcpRpc(msg, origin, env, requestHeaders = null) {
           data = runAudit({ payload: dec.data, headerPayload: dec.data });
         } else if (args.payload && typeof args.payload === "object") {
           data = runAudit({ payload: args.payload });
-        } else if (name === "deep_audit_x402_batch") {
-        const payTo = (env.PAY_TO_ADDRESS && EVM_RE.test(env.PAY_TO_ADDRESS)) ? env.PAY_TO_ADDRESS : DEFAULT_PAY_TO;
-        const challenge = makeDeepAuditChallenge(origin, payTo);
-        const chalB64 = b64EncodeJson(challenge);
-        const metaSig = params._meta && (params._meta["x402/payment"] || params._meta["payment-signature"]);
-        const hdrSig = requestHeaders ? (requestHeaders.get("PAYMENT-SIGNATURE") || requestHeaders.get("X-PAYMENT")) : null;
-        const sigRaw = typeof metaSig === "string" ? metaSig : (metaSig && typeof metaSig === "object" ? b64EncodeJson(metaSig) : hdrSig);
-        if (!sigRaw) {
-          return {
-            _httpStatus: 402,
-            _headers: { "PAYMENT-REQUIRED": chalB64, "X-PAYMENT-REQUIRED": chalB64 },
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32002, message: "Payment Required: $0.01 USDC on Base (eip155:8453)", data: challenge },
-          };
-        }
-        const fakeReq = new Request(`${origin}/api/v1/deep-audit`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": sigRaw },
-          body: JSON.stringify({ urls: Array.isArray(args.urls) ? args.urls.slice(0, 5) : [] }),
-        });
-        const paidResp = await handleDeepAuditPaid(fakeReq, origin, env);
-        const paidJson = await paidResp.json();
-        if (paidResp.status !== 200) {
-          return {
-            _httpStatus: paidResp.status,
-            _headers: { "PAYMENT-REQUIRED": chalB64, "X-PAYMENT-REQUIRED": chalB64 },
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32002, message: paidJson.error || "Payment verification failed", data: paidJson },
-          };
-        }
-        return {
-          _httpStatus: 200,
-          _headers: {
-            "PAYMENT-RESPONSE": paidResp.headers.get("PAYMENT-RESPONSE") || "",
-            "X-PAYMENT-RESPONSE": paidResp.headers.get("X-PAYMENT-RESPONSE") || "",
-          },
-          jsonrpc: "2.0",
-          id,
-          result: { isError: false, content: [{ type: "text", text: JSON.stringify(paidJson, null, 2) }], structuredContent: paidJson },
-        };
-      } else {
+        } else {
           return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Supply either header (base64 string) or payload (JSON object)." }] } };
         }
+      } else if (name === "get_x402_fix_snippets") {
+        const rt = args.runtime || "all";
+        const snippets = {
+          ok: true,
+          version: VERSION,
+          github_url: GITHUB_URL,
+          pro_kit_url: GUMROAD_URL,
+          paid_batch_endpoint: `${origin}/api/v1/deep-audit`,
+          base_usdc_eip712_extra: { name: "USD Coin", version: "2" },
+          required_response_headers: {
+            "Cache-Control": "no-store",
+            "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+          },
+        };
+        if (rt === "all" || rt === "python") {
+          snippets.python_canonical_diff_ci = "import base64, json\nhdr = json.loads(base64.b64decode(resp.headers['PAYMENT-REQUIRED']))\nbody = resp.json()\ncan = lambda o: json.dumps(o, sort_keys=True, separators=(',', ':'))\nassert can(hdr) == can(body), f'Header/body drift:\\n{can(hdr)}\\n{can(body)}'";
+        }
+        if (rt === "all" || rt === "js") {
+          snippets.js_canonical_diff_ci = "const canon = (o) => JSON.stringify(o, Object.keys(o).sort());\nconst hdr = JSON.parse(atob(res.headers.get('PAYMENT-REQUIRED')));\nconst body = await res.json();\nif (hdr.x402Version !== body.x402Version || JSON.stringify(hdr.accepts) !== JSON.stringify(body.accepts)) throw new Error('x402 header/body drift');";
+          snippets.cf_cache_and_options_check = "curl -sI -X OPTIONS https://your-api.example.com/paid | grep -iE 'allow:|access-control-expose|cache-control|cf-cache-status|age:'";
+        }
+        data = snippets;
       } else if (name === "deep_audit_x402_batch") {
         const payTo = (env.PAY_TO_ADDRESS && EVM_RE.test(env.PAY_TO_ADDRESS)) ? env.PAY_TO_ADDRESS : DEFAULT_PAY_TO;
         const challenge = makeDeepAuditChallenge(origin, payTo);

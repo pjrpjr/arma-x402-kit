@@ -62,6 +62,29 @@ curl -X POST https://arma-x402-audit.fastmesh.dev/api/audit \
   -d '{"payload":{"accepts":[{"scheme":"exact","network":"base","maxAmountRequired":"0.01"}]}}'
 ```
 
+## Canonical Header-vs-Body CI Check (v1.1.0)
+
+Prevent silent header/body version splits (and check `CF-Cache-Status`, `Age`, and `Allow` on `404`/`405` before flagging endpoints down — credit to `@obsidianstudio` on Dev.to):
+
+```python
+import base64, json
+
+hdr = json.loads(base64.b64decode(resp.headers["PAYMENT-REQUIRED"]))
+body = resp.json()
+canon = lambda o: json.dumps(o, sort_keys=True, separators=(",", ":"))
+assert canon(hdr) == canon(body), f"x402 header/body drift:\n{canon(hdr)}\n{canon(body)}"
+assert resp.headers.get("CF-Cache-Status", "").upper() not in ("HIT", "STALE", "REVALIDATED")
+assert int(resp.headers.get("Age", "0") or 0) == 0
+```
+
+## Hosted Streamable HTTP MCP Server (`/mcp`)
+
+Point any MCP client (Claude Code, Codex, Cursor) at **`https://arma-x402-audit.fastmesh.dev/mcp`** (official registry: `io.github.pjrpjr/arma-x402-audit`):
+- `audit_x402_endpoint` (free) — live 12-rule probe + multi-`accepts[]` summary
+- `audit_x402_payload` (free) — offline base64 header / JSON audit
+- `get_x402_fix_snippets` (free) — canonical JSON diff, `CF-Cache-Status`, and `OPTIONS`/`Allow` CI snippets
+- `deep_audit_x402_batch` (`$0.01` Base USDC via x402 v2) — batch audit up to 5 endpoints
+
 ## Pro Kit ($9, One-Time)
 
 Need production-hardened drop-in code instead of wiring middleware and replay stores by hand?
