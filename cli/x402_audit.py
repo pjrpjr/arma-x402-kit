@@ -516,15 +516,16 @@ def audit_payload(
     else:
         findings.append(_finding("X402-10", "PASS", "Cache-Control check skipped (payload mode)", "Run with --url to verify live response headers."))
 
-    # X402-11: CORS Expose-Headers
+    # X402-11: CORS Expose-Headers (exact token match; X-PAYMENT-REQUIRED must NOT match PAYMENT-REQUIRED!)
     if is_live:
-        expose = hdrs.get("access-control-expose-headers", "").lower()
-        if "payment-required" in expose and "payment-response" in expose:
-            findings.append(_finding("X402-11", "PASS", "CORS exposes x402 v2 headers", f"Access-Control-Expose-Headers: {hdrs.get('access-control-expose-headers')}"))
-        elif "*" in expose:
-            findings.append(_finding("X402-11", "PASS", "CORS exposes wildcard headers", "Note: explicit header list works better with credentials."))
+        expose_raw = hdrs.get("access-control-expose-headers", "")
+        expose_tokens = {tok.strip().lower() for tok in expose_raw.split(",") if tok.strip()}
+        if ("payment-required" in expose_tokens and "payment-response" in expose_tokens) or "*" in expose_tokens:
+            findings.append(_finding("X402-11", "PASS", "CORS exposes x402 v2 headers", f"Access-Control-Expose-Headers: {expose_raw}"))
+        elif "payment-required" in expose_tokens:
+            findings.append(_finding("X402-11", "WARN", "CORS missing PAYMENT-RESPONSE in exposed headers", f"Got: {expose_raw}. Browser agents cannot read settlement receipt headers.", "Expose both PAYMENT-REQUIRED and PAYMENT-RESPONSE in Access-Control-Expose-Headers."))
         else:
-            findings.append(_finding("X402-11", "WARN", "CORS does not expose PAYMENT-REQUIRED / PAYMENT-RESPONSE", "Browser/web agents cannot read x402 headers without Access-Control-Expose-Headers.", "Set Access-Control-Expose-Headers: PAYMENT-REQUIRED, PAYMENT-RESPONSE."))
+            findings.append(_finding("X402-11", "WARN", "CORS does not expose PAYMENT-REQUIRED / PAYMENT-RESPONSE", f"Got: {expose_raw or '(missing)'}. Browser/web agents cannot read x402 v2 headers (substrings like X-PAYMENT-REQUIRED do not match).", "Set Access-Control-Expose-Headers: PAYMENT-REQUIRED, PAYMENT-RESPONSE."))
     else:
         findings.append(_finding("X402-11", "PASS", "CORS check skipped (payload mode)", "Run with --url to verify live CORS headers."))
 
@@ -596,15 +597,17 @@ def audit_url(url: str) -> Dict[str, Any]:
 
     parsed_url = urllib.parse.urlparse(resp["url"])
     origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
-    wk_resp = safe_fetch(f"{origin}/.well-known/x402.json")
     wk_json = None
-    if wk_resp.get("ok") and wk_resp.get("status") == 200:
-        try:
-            cand = json.loads(wk_resp["body"])
-            if isinstance(cand, dict):
-                wk_json = cand
-        except Exception:
-            wk_json = None
+    for wk_path in ("/.well-known/x402.json", "/.well-known/x402"):
+        wk_resp = safe_fetch(f"{origin}{wk_path}")
+        if wk_resp.get("ok") and wk_resp.get("status") == 200:
+            try:
+                cand = json.loads(wk_resp["body"])
+                if isinstance(cand, dict) and (cand.get("resources") or cand.get("endpoints") or cand.get("x402Version")):
+                    wk_json = cand
+                    break
+            except Exception:
+                continue
 
     result = audit_payload(
         body_payload,

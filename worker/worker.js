@@ -335,11 +335,13 @@ function runAudit({ payload, httpStatus = null, headers = {}, headerPayload = nu
     if (cc.includes("no-store") || cc.includes("private")) f.push(finding("X402-10", "PASS", "Cache-Control safe", `Cache-Control: ${h["cache-control"]}`));
     else f.push(finding("X402-10", "WARN", "Missing Cache-Control: no-store", "CDNs could cache 402 or paid responses.", "Set Cache-Control: no-store on gated routes."));
 
-    const ex = (h["access-control-expose-headers"] || "").toLowerCase();
-    if ((ex.includes("payment-required") && ex.includes("payment-response")) || ex.includes("*")) {
-      f.push(finding("X402-11", "PASS", "CORS exposes x402 headers", h["access-control-expose-headers"]));
+    const exTokens = new Set((h["access-control-expose-headers"] || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+    if ((exTokens.has("payment-required") && exTokens.has("payment-response")) || exTokens.has("*")) {
+      f.push(finding("X402-11", "PASS", "CORS exposes x402 v2 headers", h["access-control-expose-headers"]));
+    } else if (exTokens.has("payment-required")) {
+      f.push(finding("X402-11", "WARN", "CORS missing PAYMENT-RESPONSE in exposed headers", `Got: ${h["access-control-expose-headers"]}. Browser agents cannot read settlement receipt headers.`, "Include both PAYMENT-REQUIRED and PAYMENT-RESPONSE in Access-Control-Expose-Headers."));
     } else {
-      f.push(finding("X402-11", "WARN", "CORS missing x402 exposed headers", "Browser agents cannot read PAYMENT-REQUIRED/PAYMENT-RESPONSE.", "Expose PAYMENT-REQUIRED, PAYMENT-RESPONSE."));
+      f.push(finding("X402-11", "WARN", "CORS does not expose PAYMENT-REQUIRED / PAYMENT-RESPONSE", `Got: ${h["access-control-expose-headers"] || "(missing)"}. Browser agents cannot read x402 v2 headers (substrings like X-PAYMENT-REQUIRED do not match).`, "Set Access-Control-Expose-Headers: PAYMENT-REQUIRED, PAYMENT-RESPONSE."));
     }
   } else {
     f.push(finding("X402-10", "PASS", "Cache-Control check skipped", "Run Live URL mode to inspect HTTP headers."));
@@ -770,9 +772,45 @@ el("btn-copy-fix").onclick = async () => {
 </html>`;
 }
 
-async function handleLiveAuditUrl(rawUrl) {
-  const res = await safeFetch(rawUrl);
-  if (!res.ok) return jsonResp({ ok: false, error: res.error, target: rawUrl }, 400);
+async function handleLiveAuditUrl(rawUrl, selfOrigin = "", env = {}) {
+  const check = isBlockedHost(rawUrl);
+  if (!check.ok) return jsonResp({ ok: false, error: check.error, target: rawUrl }, 400);
+  const parsed = new URL(check.url);
+  const isSelfHost =
+    (selfOrigin && parsed.origin === selfOrigin) ||
+    parsed.hostname === "arma-x402-audit.fastmesh.dev" ||
+    parsed.hostname === "arma-x402-audit.panjinrun.workers.dev";
+  let res;
+  let wellKnown = null;
+  if (isSelfHost) {
+    // Avoid Cloudflare same-zone subrequest 522 loop by auditing the live local handler response.
+    const selfResp = parsed.pathname === "/api/v1/deep-audit"
+      ? await handleDeepAuditPaid(new Request(parsed.toString(), { method: "GET" }), parsed.origin, env)
+      : parsed.pathname === "/health"
+        ? jsonResp({ ok: true, service: "arma-x402-audit", version: VERSION })
+        : parsed.pathname === "/.well-known/x402.json" || parsed.pathname === "/.well-known/x402"
+          ? jsonResp(wellKnownDoc(parsed.origin, env), 200)
+          : new Response("Not Found", { status: 404 });
+    const sHeaders = {};
+    for (const [k, v] of selfResp.headers.entries()) sHeaders[k.toLowerCase()] = v;
+    res = { ok: true, url: parsed.toString(), origin: parsed.origin, status: selfResp.status, headers: sHeaders, body: await selfResp.text() };
+    wellKnown = wellKnownDoc(parsed.origin, env);
+  } else {
+    res = await safeFetch(rawUrl);
+    if (!res.ok) return jsonResp({ ok: false, error: res.error, target: rawUrl }, 400);
+    for (const wkPath of ["/.well-known/x402.json", "/.well-known/x402"]) {
+      const wk = await safeFetch(`${res.origin}${wkPath}`);
+      if (wk.ok && wk.status === 200) {
+        try {
+          const p = JSON.parse(wk.body);
+          if (p && typeof p === "object" && (Array.isArray(p.resources) || Array.isArray(p.endpoints) || p.x402Version)) {
+            wellKnown = p;
+            break;
+          }
+        } catch {}
+      }
+    }
+  }
   let headerPayload = null;
   let headerError = null;
   if (res.headers["payment-required"]) {
@@ -785,17 +823,10 @@ async function handleLiveAuditUrl(rawUrl) {
     const p = JSON.parse(res.body);
     if (p && typeof p === "object" && !Array.isArray(p)) bodyPayload = p;
   } catch {}
-  let wellKnown = null;
-  const wk = await safeFetch(`${res.origin}/.well-known/x402.json`);
-  if (wk.ok && wk.status === 200) {
-    try {
-      const p = JSON.parse(wk.body);
-      if (p && typeof p === "object") wellKnown = p;
-    } catch {}
-  }
   const out = runAudit({ payload: bodyPayload, httpStatus: res.status, headers: res.headers, headerPayload, headerError, wellKnown, url: res.url });
   out.http_status = res.status;
   out.well_known_found = Boolean(wellKnown);
+  if (isSelfHost) out.audit_mode = "local_self_short_circuit";
   return jsonResp(out, 200);
 }
 
@@ -885,7 +916,7 @@ export default {
         facilitator: env.FACILITATOR_URL || DEFAULT_FACILITATOR,
       });
     }
-    if (url.pathname === "/.well-known/x402.json") {
+    if (url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/x402") {
       return jsonResp(wellKnownDoc(origin, env), 200);
     }
     if (url.pathname === "/llms.txt") {
@@ -898,12 +929,12 @@ export default {
       if (request.method === "GET") {
         const target = url.searchParams.get("url") || "";
         if (!target) return jsonResp({ ok: false, error: "Provide ?url=https://... or POST JSON body." }, 400);
-        return handleLiveAuditUrl(target);
+        return handleLiveAuditUrl(target, origin, env);
       }
       if (request.method === "POST") {
         let body;
         try { body = await request.json(); } catch { return jsonResp({ ok: false, error: "Invalid JSON body." }, 400); }
-        if (typeof body.url === "string" && body.url.trim()) return handleLiveAuditUrl(body.url.trim());
+        if (typeof body.url === "string" && body.url.trim()) return handleLiveAuditUrl(body.url.trim(), origin, env);
         if (typeof body.header === "string" && body.header.trim()) {
           const dec = b64DecodeJson(body.header);
           if (!dec.data) return jsonResp({ ok: false, error: dec.error }, 400);

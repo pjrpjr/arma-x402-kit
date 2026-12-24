@@ -102,6 +102,21 @@ class TestX402Audit(unittest.TestCase):
         x03_split = [f for f in res_split["findings"] if f["id"] == "X402-03"][0]
         self.assertEqual(x03_split["severity"], "CRITICAL")
 
+    def test_cors_exact_token_match_rejects_x_prefixed_only(self) -> None:
+        hdr = self._load("valid-bazaar-v2.json")
+        res = x402_audit.audit_payload(
+            hdr,
+            http_status=402,
+            headers={
+                "payment-required": base64.b64encode(json.dumps(hdr).encode()).decode(),
+                "access-control-expose-headers": "X-PAYMENT-REQUIRED, X-PAYMENT-RESPONSE, X-Run402-Id",
+            },
+            header_payload=hdr,
+            url="https://api.example.com/v1/sentiment",
+        )
+        x11 = [f for f in res["findings"] if f["id"] == "X402-11"][0]
+        self.assertEqual(x11["severity"], "WARN")
+
     def test_ssrf_guard_blocks_private_and_http(self) -> None:
         for bad in (
             "http://example.com/api",
