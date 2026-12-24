@@ -230,8 +230,16 @@ function runAudit({ payload, httpStatus = null, headers = {}, headerPayload = nu
   }
 
   const ver = active.x402Version;
-  if (headerPayload && payload && (headerPayload.x402Version !== payload.x402Version || (headerPayload.accepts || []).length !== (payload.accepts || []).length)) {
-    f.push(finding("X402-03", "CRITICAL", "Header/body desynchronization", "PAYMENT-REQUIRED header differs from JSON body.", "Serialize one canonical challenge object to both header and body."));
+  const hdrVer = headerPayload ? headerPayload.x402Version : undefined;
+  const bodyVer = payload && typeof payload === "object" ? payload.x402Version : undefined;
+  const bodyAccepts = payload && typeof payload === "object" && Array.isArray(payload.accepts) ? payload.accepts : null;
+  const hdrAccepts = headerPayload && Array.isArray(headerPayload.accepts) ? headerPayload.accepts : [];
+  if (headerPayload && payload && typeof payload === "object" && bodyVer !== undefined && bodyVer !== hdrVer) {
+    f.push(finding("X402-03", "CRITICAL", "Header/body version split", `PAYMENT-REQUIRED header declares x402Version=${hdrVer} while JSON body declares x402Version=${bodyVer}.`, "Serialize one canonical challenge object to both header and body."));
+  } else if (headerPayload && bodyAccepts && bodyAccepts.length !== hdrAccepts.length) {
+    f.push(finding("X402-03", "CRITICAL", "Header/body accepts[] desynchronization", `Header has ${hdrAccepts.length} accepts[] entries while body has ${bodyAccepts.length}.`, "Serialize one canonical challenge object to both header and body."));
+  } else if (headerPayload && payload && typeof payload === "object" && bodyVer === undefined && bodyAccepts === null && hdrVer === 2) {
+    f.push(finding("X402-03", "WARN", "Header-authoritative v2 (body omits x402Version)", "Allowed in strict v2, but may break legacy/body-fallback clients.", "Mirror the challenge JSON in the 402 response body for maximum compatibility."));
   } else if (ver === 2) {
     f.push(finding("X402-03", "PASS", "x402Version is 2", "Matches current v2 specification."));
   } else if (ver === 1) {

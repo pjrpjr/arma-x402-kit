@@ -378,11 +378,21 @@ def audit_payload(
     # X402-03: Header/body parity & x402Version
     ver = active.get("x402Version")
     parity_issue = ""
+    header_only_warn = ""
     if header_payload is not None and isinstance(payload, dict):
-        if header_payload.get("x402Version") != payload.get("x402Version") or len(header_payload.get("accepts", [])) != len(payload.get("accepts", [])):
-            parity_issue = "PAYMENT-REQUIRED header and JSON body differ in x402Version or accepts[] length."
+        body_ver = payload.get("x402Version")
+        body_accepts = payload.get("accepts")
+        hdr_accepts = header_payload.get("accepts") if isinstance(header_payload.get("accepts"), list) else []
+        if body_ver is not None and body_ver != header_payload.get("x402Version"):
+            parity_issue = f"PAYMENT-REQUIRED header declares x402Version={header_payload.get('x402Version')!r} while JSON body declares x402Version={body_ver!r}."
+        elif isinstance(body_accepts, list) and len(body_accepts) != len(hdr_accepts):
+            parity_issue = f"PAYMENT-REQUIRED header has {len(hdr_accepts)} accepts[] entries while JSON body has {len(body_accepts)}."
+        elif body_ver is None and body_accepts is None and header_payload.get("x402Version") == 2:
+            header_only_warn = "JSON body omits x402Version/accepts[] while PAYMENT-REQUIRED header is valid v2 (allowed in strict v2, but may break body-fallback clients)."
     if parity_issue:
         findings.append(_finding("X402-03", "CRITICAL", "Header/body desynchronization", parity_issue, "Serialize a single challenge object into both the PAYMENT-REQUIRED header and response body."))
+    elif header_only_warn:
+        findings.append(_finding("X402-03", "WARN", "Header-authoritative v2 (body omits x402Version)", header_only_warn, "Mirror the challenge JSON in the 402 body for legacy/body-fallback compatibility."))
     elif ver == 2:
         findings.append(_finding("X402-03", "PASS", "x402Version is 2", "Top-level x402Version=2 matches the current spec."))
     elif ver == 1:

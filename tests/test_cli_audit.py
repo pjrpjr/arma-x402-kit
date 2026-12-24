@@ -79,6 +79,29 @@ class TestX402Audit(unittest.TestCase):
         self.assertIn("X402-01", crit_ids)
         self.assertIn("X402-02", crit_ids)
 
+    def test_header_body_split_vs_header_authoritative_v2(self) -> None:
+        hdr = self._load("valid-bazaar-v2.json")
+        # Empty/info body omitting x402Version -> WARN, not CRITICAL
+        res_info = x402_audit.audit_payload(
+            {"error": "Payment required"},
+            http_status=402,
+            headers={"payment-required": base64.b64encode(json.dumps(hdr).encode()).decode()},
+            header_payload=hdr,
+            url="https://api.example.com/v1/sentiment",
+        )
+        x03_info = [f for f in res_info["findings"] if f["id"] == "X402-03"][0]
+        self.assertEqual(x03_info["severity"], "WARN")
+        # True v2 header vs v1 body split -> CRITICAL
+        res_split = x402_audit.audit_payload(
+            {"x402Version": 1, "accepts": []},
+            http_status=402,
+            headers={"payment-required": base64.b64encode(json.dumps(hdr).encode()).decode()},
+            header_payload=hdr,
+            url="https://api.example.com/v1/sentiment",
+        )
+        x03_split = [f for f in res_split["findings"] if f["id"] == "X402-03"][0]
+        self.assertEqual(x03_split["severity"], "CRITICAL")
+
     def test_ssrf_guard_blocks_private_and_http(self) -> None:
         for bad in (
             "http://example.com/api",
