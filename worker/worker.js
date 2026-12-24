@@ -524,6 +524,11 @@ function wellKnownDoc(origin, env) {
         status: "active",
       },
     ],
+    mcp: {
+      transport: "streamable-http",
+      url: `${origin}/mcp`,
+      tools: ["audit_x402_endpoint", "audit_x402_payload", "deep_audit_x402_batch"],
+    },
   };
 }
 
@@ -536,7 +541,8 @@ function llmsTxt(origin, env) {
 ## Free Endpoints
 - GET ${origin}/api/audit?url=https://YOUR_ENDPOINT — Probes a public HTTPS x402 endpoint (SSRF-guarded) against 12 traps and returns score, findings, and remediated x402 v2 JSON.
 - POST ${origin}/api/audit — Body: { "payload": {...} } or { "header": "<base64>" } or { "url": "https://..." }.
-- GET ${origin}/.well-known/x402.json — Machine-readable x402 discovery manifest.
+- GET ${origin}/.well-known/x402.json — Machine-readable x402 discovery manifest (also at /.well-known/x402).
+- POST ${origin}/mcp — Stateless Streamable HTTP MCP server exposing audit_x402_endpoint (free), audit_x402_payload (free), and deep_audit_x402_batch ($0.01 Base USDC via x402 v2).
 - GET ${origin}/health — Service health check.
 
 ## Paid x402 v2 Endpoint (ACTIVE — $0.01 Base USDC)
@@ -895,6 +901,225 @@ async function handleDeepAuditPaid(request, origin, env) {
   );
 }
 
+const MCP_TOOLS = [
+  {
+    name: "audit_x402_endpoint",
+    description: "Probe a live public HTTPS x402 v1/v2 endpoint (SSRF-guarded, unpaid GET) against 12 PayAI, 402index & Coinbase CDP Bazaar readiness rules and return score, findings, and remediated x402 v2 JSON.",
+    inputSchema: {
+      type: "object",
+      properties: { url: { type: "string", description: "Public https:// x402 endpoint URL to audit." } },
+      required: ["url"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "audit_x402_payload",
+    description: "Audit a base64 PAYMENT-REQUIRED header or raw x402 v1/v2 JSON challenge object offline against 12 rules (EIP-712 USD Coin v2, Python bytes nonce, 6-vs-18 decimals, extensions.bazaar) and return remediated JSON.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        header: { type: "string", description: "Raw base64 PAYMENT-REQUIRED header value." },
+        payload: { type: "object", description: "Decoded x402 JSON challenge object." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "deep_audit_x402_batch",
+    description: "Batch-audit up to 5 public HTTPS x402 endpoints in one call with remediated JSON challenges. Paid x402 v2 tool ($0.01 USDC on Base eip155:8453 via PayAI); unpaid calls return HTTP 402 with PAYMENT-REQUIRED header.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        urls: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 5, description: "Up to 5 public https:// x402 endpoint URLs." },
+      },
+      required: ["urls"],
+      additionalProperties: false,
+    },
+  },
+];
+
+async function handleMcpRpc(msg, origin, env, requestHeaders = null) {
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" } };
+  }
+  const { id, method, params = {} } = msg;
+  if (method === "notifications/initialized" || method.startsWith("notifications/")) return null;
+  if (method === "initialize") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-03-26",
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "arma-x402-audit", version: VERSION },
+      },
+    };
+  }
+  if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+  if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
+  if (method === "tools/call") {
+    const name = params.name;
+    const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+    try {
+      let data;
+      if (name === "audit_x402_endpoint") {
+        if (typeof args.url !== "string" || !args.url.trim()) {
+          return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Missing required argument: url" }] } };
+        }
+        const resp = await handleLiveAuditUrl(args.url.trim(), origin, env);
+        data = await resp.json();
+      } else if (name === "audit_x402_payload") {
+        if (typeof args.header === "string" && args.header.trim()) {
+          const dec = b64DecodeJson(args.header);
+          if (!dec.data) {
+            return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: dec.error }] } };
+          }
+          data = runAudit({ payload: dec.data, headerPayload: dec.data });
+        } else if (args.payload && typeof args.payload === "object") {
+          data = runAudit({ payload: args.payload });
+        } else if (name === "deep_audit_x402_batch") {
+        const payTo = (env.PAY_TO_ADDRESS && EVM_RE.test(env.PAY_TO_ADDRESS)) ? env.PAY_TO_ADDRESS : DEFAULT_PAY_TO;
+        const challenge = makeDeepAuditChallenge(origin, payTo);
+        const chalB64 = b64EncodeJson(challenge);
+        const metaSig = params._meta && (params._meta["x402/payment"] || params._meta["payment-signature"]);
+        const hdrSig = requestHeaders ? (requestHeaders.get("PAYMENT-SIGNATURE") || requestHeaders.get("X-PAYMENT")) : null;
+        const sigRaw = typeof metaSig === "string" ? metaSig : (metaSig && typeof metaSig === "object" ? b64EncodeJson(metaSig) : hdrSig);
+        if (!sigRaw) {
+          return {
+            _httpStatus: 402,
+            _headers: { "PAYMENT-REQUIRED": chalB64, "X-PAYMENT-REQUIRED": chalB64 },
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32002, message: "Payment Required: $0.01 USDC on Base (eip155:8453)", data: challenge },
+          };
+        }
+        const fakeReq = new Request(`${origin}/api/v1/deep-audit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": sigRaw },
+          body: JSON.stringify({ urls: Array.isArray(args.urls) ? args.urls.slice(0, 5) : [] }),
+        });
+        const paidResp = await handleDeepAuditPaid(fakeReq, origin, env);
+        const paidJson = await paidResp.json();
+        if (paidResp.status !== 200) {
+          return {
+            _httpStatus: paidResp.status,
+            _headers: { "PAYMENT-REQUIRED": chalB64, "X-PAYMENT-REQUIRED": chalB64 },
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32002, message: paidJson.error || "Payment verification failed", data: paidJson },
+          };
+        }
+        return {
+          _httpStatus: 200,
+          _headers: {
+            "PAYMENT-RESPONSE": paidResp.headers.get("PAYMENT-RESPONSE") || "",
+            "X-PAYMENT-RESPONSE": paidResp.headers.get("X-PAYMENT-RESPONSE") || "",
+          },
+          jsonrpc: "2.0",
+          id,
+          result: { isError: false, content: [{ type: "text", text: JSON.stringify(paidJson, null, 2) }], structuredContent: paidJson },
+        };
+      } else {
+          return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Supply either header (base64 string) or payload (JSON object)." }] } };
+        }
+      } else if (name === "deep_audit_x402_batch") {
+        const payTo = (env.PAY_TO_ADDRESS && EVM_RE.test(env.PAY_TO_ADDRESS)) ? env.PAY_TO_ADDRESS : DEFAULT_PAY_TO;
+        const challenge = makeDeepAuditChallenge(origin, payTo);
+        const chalB64 = b64EncodeJson(challenge);
+        const metaSig = params._meta && (params._meta["x402/payment"] || params._meta["payment-signature"]);
+        const hdrSig = requestHeaders ? (requestHeaders.get("PAYMENT-SIGNATURE") || requestHeaders.get("X-PAYMENT")) : null;
+        const sigRaw = typeof metaSig === "string" ? metaSig : (metaSig && typeof metaSig === "object" ? b64EncodeJson(metaSig) : hdrSig);
+        if (!sigRaw) {
+          return {
+            _httpStatus: 402,
+            _headers: { "PAYMENT-REQUIRED": chalB64, "X-PAYMENT-REQUIRED": chalB64 },
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32002, message: "Payment Required: $0.01 USDC on Base (eip155:8453)", data: challenge },
+          };
+        }
+        const fakeReq = new Request(`${origin}/api/v1/deep-audit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": sigRaw },
+          body: JSON.stringify({ urls: Array.isArray(args.urls) ? args.urls.slice(0, 5) : [] }),
+        });
+        const paidResp = await handleDeepAuditPaid(fakeReq, origin, env);
+        const paidJson = await paidResp.json();
+        if (paidResp.status !== 200) {
+          return {
+            _httpStatus: paidResp.status,
+            _headers: { "PAYMENT-REQUIRED": chalB64, "X-PAYMENT-REQUIRED": chalB64 },
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32002, message: paidJson.error || "Payment verification failed", data: paidJson },
+          };
+        }
+        return {
+          _httpStatus: 200,
+          _headers: {
+            "PAYMENT-RESPONSE": paidResp.headers.get("PAYMENT-RESPONSE") || "",
+            "X-PAYMENT-RESPONSE": paidResp.headers.get("X-PAYMENT-RESPONSE") || "",
+          },
+          jsonrpc: "2.0",
+          id,
+          result: { isError: false, content: [{ type: "text", text: JSON.stringify(paidJson, null, 2) }], structuredContent: paidJson },
+        };
+      } else {
+        return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: data.ok === false,
+          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          structuredContent: data,
+        },
+      };
+    } catch (err) {
+      return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: `Tool error: ${err.message}` }] } };
+    }
+  }
+  return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
+}
+
+async function handleMcpRequest(request, origin, env) {
+  if (request.method === "GET") {
+    return jsonResp({ ok: true, server: "arma-x402-audit", version: VERSION, transport: "streamable-http", mcp_endpoint: `${origin}/mcp`, tools: MCP_TOOLS.map((t) => t.name) }, 200);
+  }
+  if (request.method === "DELETE") {
+    return new Response(null, { status: 204, headers: corsHeaders() });
+  }
+  if (request.method !== "POST") {
+    return jsonResp({ ok: false, error: "Method not allowed. Use POST JSON-RPC 2.0." }, 405);
+  }
+  let body;
+  try { body = await request.json(); } catch {
+    return jsonResp({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+  }
+  if (Array.isArray(body)) {
+    const out = [];
+    for (const item of body.slice(0, 10)) {
+      const r = await handleMcpRpc(item, origin, env, request.headers);
+      if (r) {
+        const clean = { ...r };
+        delete clean._httpStatus;
+        delete clean._headers;
+        out.push(clean);
+      }
+    }
+    return out.length ? jsonResp(out, 200) : new Response(null, { status: 202, headers: corsHeaders() });
+  }
+  const res = await handleMcpRpc(body, origin, env, request.headers);
+  if (res === null) return new Response(null, { status: 202, headers: corsHeaders() });
+  const httpStatus = res._httpStatus || 200;
+  const extraHeaders = res._headers || {};
+  const clean = { ...res };
+  delete clean._httpStatus;
+  delete clean._headers;
+  return jsonResp(clean, httpStatus, extraHeaders);
+}
+
 export default {
   async fetch(request, env = {}) {
     const url = new URL(request.url);
@@ -956,12 +1181,15 @@ export default {
     if (url.pathname === "/api/v1/deep-audit") {
       return handleDeepAuditPaid(request, origin, env);
     }
+    if (url.pathname === "/mcp") {
+      return handleMcpRequest(request, origin, env);
+    }
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return new Response(renderHtml(origin, true), {
         status: 200,
         headers: corsHeaders({ "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=60" }),
       });
     }
-    return jsonResp({ ok: false, error: "Not found", endpoints: ["/", "/health", "/api/audit", "/api/v1/deep-audit", "/.well-known/x402.json", "/llms.txt"] }, 404);
+    return jsonResp({ ok: false, error: "Not found", endpoints: ["/", "/health", "/api/audit", "/api/v1/deep-audit", "/mcp", "/.well-known/x402.json", "/.well-known/x402", "/llms.txt"] }, 404);
   },
 };
